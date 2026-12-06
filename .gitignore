@@ -1,0 +1,7 @@
+build/
+*.elf
+*.smdh
+*.3dsx
+*.cia
+cia/banner.bnr
+cia/icon.smdh
