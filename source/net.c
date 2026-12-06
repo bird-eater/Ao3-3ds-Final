@@ -9,9 +9,9 @@
 #define MAX_BODY (24u * 1024 * 1024)
 #define CACHE_CLEAR_THRESHOLD (2u * 1024 * 1024)  /* free the page cache once a body buffer grows past this */
 #define SOC_SIZE 0x100000
-#define MIN_GAP_MS 1500ULL      /* minimum spacing between network requests */
-#define RETRY_WAIT_S 15         /* minimum wait after an HTTP 429 (Retry-After is clamped to [RETRY_WAIT_S, 120]) */
-#define RETRY_MAX_S 120
+#define MIN_GAP_MS 2000ULL      /* minimum spacing between live AO3 requests (stays under the burst limiter) */
+#define RETRY_WAIT_S 15         /* minimum wait after an HTTP 429 (Retry-After is clamped to [RETRY_WAIT_S, RETRY_MAX_S]) */
+#define RETRY_MAX_S 90
 #define MAX_429_RETRIES 2
 
 static u32 *soc_buf;
@@ -29,50 +29,64 @@ const char *net_get_status(void) { return g_net_status; }
 
 typedef struct { char *p; size_t n; size_t cap; } Body;
 
-/* ---------- in-memory page cache (last 8 pages) ---------- */
-#define CACHE_N 8
-#define CACHE_MAX (400u * 1024)   /* don't cache huge pages (big fandom lists) */
-typedef struct { char key[460]; char *data; size_t len; unsigned used; } CEnt;
+/* ---------- in-memory GET response cache: 12-slot ring, 256 KB max per entry, 10-minute TTL ---------- */
+#define CACHE_N 12
+#define CACHE_MAX (256u * 1024)          /* bodies larger than this are never cached */
+#define CACHE_TTL_MS 600000ULL           /* 10 minutes */
+typedef struct { char key[460]; char *data; size_t len; u64 stored_ms; } CEnt;
 static CEnt cache[CACHE_N];
-static unsigned tick;
+static int cache_head;                   /* next ring slot to overwrite */
 
 static void key_of(const char *url, char *k, size_t c) { snprintf(k, c, "%d|%s", g_mature ? 1 : 0, url); }
 
+static void cache_free_slot(int i) {
+    free(cache[i].data);
+    cache[i].data = NULL;
+    cache[i].len = 0;
+    cache[i].stored_ms = 0;
+    cache[i].key[0] = 0;
+}
+
+/* Returns a heap copy of a fresh cached body (caller frees), or NULL on miss / expired entry. */
 static char *cache_get(const char *key) {
+    u64 now = osGetTime();
     for (int i = 0; i < CACHE_N; i++) {
-        if (cache[i].data && !strcmp(cache[i].key, key)) {
-            char *o = malloc(cache[i].len + 1);
-            if (!o) return NULL;
-            memcpy(o, cache[i].data, cache[i].len + 1);
-            cache[i].used = ++tick;
-            return o;
+        if (!cache[i].data || strcmp(cache[i].key, key)) continue;
+        if (now < cache[i].stored_ms || now - cache[i].stored_ms > CACHE_TTL_MS) {   /* stale: evict, go live */
+            cache_free_slot(i);
+            return NULL;
         }
+        char *o = malloc(cache[i].len + 1);
+        if (!o) return NULL;
+        memcpy(o, cache[i].data, cache[i].len + 1);
+        return o;
     }
     return NULL;
 }
 
 static void cache_put(const char *key, const char *d, size_t n) {
     if (n > CACHE_MAX) return;
-    int v = -1;
-    for (int i = 0; i < CACHE_N; i++) if (!cache[i].data) { v = i; break; }
-    if (v < 0) { v = 0; for (int i = 1; i < CACHE_N; i++) if (cache[i].used < cache[v].used) v = i; }
     char *c = malloc(n + 1);
     if (!c) return;
-    memcpy(c, d, n + 1);
+    memcpy(c, d, n);
+    c[n] = 0;
+
+    int v = -1;
+    for (int i = 0; i < CACHE_N; i++)                  /* same URL already cached: refresh it in place */
+        if (cache[i].data && !strcmp(cache[i].key, key)) { v = i; break; }
+    if (v < 0) { v = cache_head; cache_head = (cache_head + 1) % CACHE_N; }   /* ring: overwrite the oldest slot */
+
     free(cache[v].data);
     snprintf(cache[v].key, sizeof cache[v].key, "%s", key);
-    cache[v].data = c; cache[v].len = n; cache[v].used = ++tick;
+    cache[v].data = c;
+    cache[v].len = n;
+    cache[v].stored_ms = osGetTime();
 }
 
-/* Frees every cached page so the heap has the most contiguous memory possible. */
-static void cache_clear(void) {
-    for (int i = 0; i < CACHE_N; i++) {
-        free(cache[i].data);
-        cache[i].data = NULL;
-        cache[i].len = 0;
-        cache[i].used = 0;
-        cache[i].key[0] = 0;
-    }
+/* Frees every cached page (explicit refresh, or to give the heap the most contiguous memory possible). */
+void net_cache_clear(void) {
+    for (int i = 0; i < CACHE_N; i++) cache_free_slot(i);
+    cache_head = 0;
 }
 
 /* ---------- helpers ---------- */
@@ -88,7 +102,7 @@ static size_t on_data(char *d, size_t sz, size_t cnt, void *u) {
         if (ncap > (size_t)MAX_BODY + 1) ncap = (size_t)MAX_BODY + 1;
 
         /* Huge page incoming: drop the page cache first to free heap for the realloc. */
-        if (ncap > CACHE_CLEAR_THRESHOLD) cache_clear();
+        if (ncap > CACHE_CLEAR_THRESHOLD) net_cache_clear();
 
         char *t = realloc(b->p, ncap);
         if (!t) return 0;
@@ -135,18 +149,18 @@ static void rate_limit_wait(void) {
     if (gap < MIN_GAP_MS) svcSleepThread((s64)(MIN_GAP_MS - gap) * 1000000LL);
 }
 
-/* Live countdown for an HTTP 429: updates g_net_status every second, pokes the UI hook, sleeps in 100 ms steps and
+/* Live countdown for an HTTP 429 ("AO3 busy — auto-retrying in Xs (B: cancel)"): updates g_net_status every second, pokes the UI hook, sleeps in 100 ms steps and
    watches for B. Returns true if cancelled. */
 static bool rate_countdown(long wait_s) {
     u64 end = osGetTime() + (u64)wait_s * 1000ULL;
-    int shown = -1;
+    long shown = -1;
     for (;;) {
         u64 now = osGetTime();
         if (now >= end) break;
-        int rem = (int)((end - now + 999ULL) / 1000ULL);
+        long rem = (long)((end - now + 999ULL) / 1000ULL);
         if (rem != shown) {
             shown = rem;
-            snprintf(g_net_status, sizeof(g_net_status), "AO3 rate limit — retrying in %ds (B: cancel)", rem);
+            snprintf(g_net_status, sizeof(g_net_status), "AO3 busy — auto-retrying in %lds (B: cancel)", rem);
             if (g_prog_fn) g_prog_fn(0, 0);
         }
         svcSleepThread(100000000LL);                   /* 100 ms */
@@ -175,7 +189,7 @@ void net_init(void) {
 }
 
 void net_exit(void) {
-    cache_clear();
+    net_cache_clear();
     if (g_curl) curl_easy_cleanup(g_curl);
     g_curl = NULL;
     curl_global_cleanup();
@@ -238,7 +252,7 @@ char *net_get(const char *url0, char *err, size_t ec) {
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
 
-        if (rc == CURLE_OK && code == 429 && retries429 < MAX_429_RETRIES) {   /* honour Retry-After, retry up to 2 times */
+        if (rc == CURLE_OK && code == 429 && retries429 < MAX_429_RETRIES) {   /* honour Retry-After (clamped 15..90 s), auto-retry */
             curl_off_t wait_s = 0;
 #if LIBCURL_VERSION_NUM >= 0x074200                    /* CURLINFO_RETRY_AFTER needs libcurl 7.66.0 */
             curl_easy_getinfo(c, CURLINFO_RETRY_AFTER, &wait_s);

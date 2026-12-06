@@ -18,6 +18,7 @@
 /* live download progress hook, implemented in net.c (identical redeclaration is harmless if ao3.h has it too) */
 typedef void (*NetProgressFn)(long dlnow, long dltotal);
 void net_set_progress(NetProgressFn fn);
+extern const char *net_get_status(void);          /* 429 countdown etc., implemented in net.c */
 
 #define SH 240
 #define ROWS 6
@@ -572,6 +573,8 @@ static void on_net_progress(long dlnow, long dltotal) {
         snprintf(msg, sizeof msg, TR("%c Loading... %ld KB", "%c Cargando... %ld KB"), spin[(now / 100ULL) % 4], kb);
     }
     Tc(msg, 160, by - 30, 0.5f, C_FG);
+    const char *nst = net_get_status();                              /* e.g. "AO3 busy — auto-retrying in 42s (B: cancel)" */
+    if (nst && nst[0] != '\0') Tc(nst, 160, by - 15, 0.4f, C_ACC);
     Tc(TR("Hold B to cancel", "Mantén B para cancelar"), 160, by + bh + 12, 0.45f, C_DIM);
 
     C2D_TextBufClear(tb);
