@@ -1,3 +1,4 @@
+<img width="1000" height="1000" alt="463010" src="https://github.com/user-attachments/assets/2ae80fcd-7c2c-4d3a-af21-26f4d81fd74e" />
 # AO3 3DS
 
 An unofficial, feature-rich **Archive of Our Own (AO3)** reader homebrew for the **Nintendo 3DS** family, built natively with `libctru` and `citro2d`—featuring **Chocko**, an interactive mascot guide!
