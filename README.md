@@ -63,3 +63,10 @@ Requires [devkitPro](https://devkitpro.org) (`devkitARM`, `libctru`, `citro2d`, 
 tex3ds -i gfx/sprites.t3s -o romfs/gfx/sprites.t3x
 make
 ```
+
+## Credits & AI Transparency
+
+- **Original Art, Mascot & Audio (100% Human-Made):** Chocko's character design, all sprite expressions, UI icons/banners, and audio/sound design were created by me without AI.
+- **Concept, UX Direction & Testing:** App design, features, bilingual Spanish localization review, and real-hardware 3DS testing by **bird-eat**.
+- **Code Assistance:** AI tools (Claude & Gemini) were used to assist with writing, debugging, and optimizing the C (`libctru` / `citro2d` / `libcurl`) codebase and GitHub Actions build workflow.
+
